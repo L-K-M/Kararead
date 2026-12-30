@@ -371,30 +371,47 @@ class KarakeepRepository @Inject constructor(
     /**
      * Pull the server's highlights for an article into the cache (best-effort;
      * a no-op offline). Server rows are authoritative, but unsynced local
-     * highlights are kept, and any the user deleted offline (a queued DELETE)
-     * aren't resurrected.
+     * highlights are kept, and so are the changes waiting in the outbox.
      */
     suspend fun refreshHighlights(bookmarkId: String) {
+        val queued = highlightOpDao.all()
         val server = runCatching {
             api().getBookmarkHighlights(bookmarkId).highlights.map { it.toDomain() }
         }.getOrNull() ?: return
-        val pendingDeletes = highlightOpDao.all()
-            .filter { it.type == HighlightOpEntity.TYPE_DELETE }
-            .map { it.highlightId }
-            .toSet()
-        val fresh = server
-            .filterNot { it.id in pendingDeletes }
-            .map { it.toCacheEntity(synced = true) }
+        val fresh = withQueuedChanges(server, queued).map { it.toCacheEntity(synced = true) }
         highlightDao.deleteSyncedForBookmark(bookmarkId)
         highlightDao.upsertAll(fresh)
     }
 
     /**
+     * The server's highlights as the user left them. Until the outbox has been
+     * sent, the server still has the ones deleted offline and the old text of
+     * notes edited offline. What was [queued] before the request counts, too: it
+     * may have been sent since, too late for this answer.
+     */
+    private suspend fun withQueuedChanges(
+        server: List<Highlight>,
+        queued: List<HighlightOpEntity>,
+    ): List<Highlight> {
+        val ops = queued + highlightOpDao.all()
+        val deleted = ops.filter { it.type == HighlightOpEntity.TYPE_DELETE }
+            .map { it.highlightId }
+            .toSet()
+        val notes = ops.filter { it.type == HighlightOpEntity.TYPE_UPDATE_NOTE }
+            .associate { it.highlightId to it.note }
+        return server
+            .filterNot { it.id in deleted }
+            .map { if (it.id in notes) it.copy(note = notes[it.id]) else it }
+    }
+
+    /**
      * Every highlight across all bookmarks (for the Highlights screen). Server
      * order when reachable — and the results refill the cache — falling back to
-     * whatever is cached when offline.
+     * whatever is cached when offline. Highlights the server doesn't have yet
+     * come first, like the newest ones of the server.
      */
     suspend fun getAllHighlights(max: Int = 1000): List<Highlight> = runCatching {
+        val queued = highlightOpDao.all()
         val out = mutableListOf<Highlight>()
         var cursor: String? = null
         do {
@@ -405,8 +422,10 @@ class KarakeepRepository @Inject constructor(
             out += page.highlights.map { it.toDomain() }
             cursor = page.nextCursor
         } while (cursor != null && out.size < max)
-        runCatching { highlightDao.upsertAll(out.map { it.toCacheEntity(synced = true) }) }
-        out
+        val synced = withQueuedChanges(out, queued)
+        val unsynced = highlightDao.all().filterNot { it.synced }.map { it.toDomain() }
+        runCatching { highlightDao.upsertAll(synced.map { it.toCacheEntity(synced = true) }) }
+        unsynced + synced
     }.getOrElse {
         highlightDao.all().map { it.toDomain() }
     }
@@ -424,6 +443,8 @@ class KarakeepRepository @Inject constructor(
                 api().updateHighlight(id, UpdateHighlightRequest(note = note)).toDomain()
             }.getOrNull()
             if (server != null) {
+                // An older text may still be waiting. Sent later, it would replace this one.
+                highlightOpDao.deleteForHighlightAndType(id, HighlightOpEntity.TYPE_UPDATE_NOTE)
                 highlightDao.upsert(server.toCacheEntity(synced = true))
                 return@withContext server
             }
