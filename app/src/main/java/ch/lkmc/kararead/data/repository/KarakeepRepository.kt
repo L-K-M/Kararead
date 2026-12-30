@@ -50,8 +50,11 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.time.LocalDate
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -358,6 +361,25 @@ class KarakeepRepository @Inject constructor(
     // (highlight_op) that the same WorkManager sync as the archive/favourite
     // outbox replays once the server is reachable again.
 
+    // A new highlight has a local id until the server has created it. The user
+    // can write a note for it or remove it before that. Moving it to the
+    // server's id must not cross with either.
+    private val highlightLock = Mutex()
+
+    /** New highlights that [createHighlight] is sending, by their local ids. */
+    private val creating: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    /** New highlights the user has removed again, by their local ids. */
+    private val removed: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    /** The server's ids of new highlights, by their local ids. */
+    private val serverIds = ConcurrentHashMap<String, String>()
+
+    /** The id a highlight has now. A screen may still know it by its local one. */
+    fun currentHighlightId(id: String): String = serverIds[id] ?: id
+
+    private fun isLocalHighlight(id: String) = id.startsWith(CachedHighlightEntity.LOCAL_ID_PREFIX)
+
     private fun CachedHighlightEntity.toDomain() =
         Highlight(id, bookmarkId, startOffset, endOffset, color, text, note)
 
@@ -434,36 +456,68 @@ class KarakeepRepository @Inject constructor(
     suspend fun getBookmarkMeta(bookmarkId: String): Bookmark =
         api().getBookmark(bookmarkId, includeContent = false).toDomain(assetResolver)
 
-    suspend fun updateHighlightNote(id: String, note: String): Highlight = withContext(NonCancellable) {
-        val existing = highlightDao.get(id)
-        existing?.let { highlightDao.upsert(it.copy(note = note, updatedAt = System.currentTimeMillis())) }
-        val isLocal = id.startsWith(CachedHighlightEntity.LOCAL_ID_PREFIX)
-        if (!isLocal) {
+    suspend fun updateHighlightNote(highlightId: String, note: String): Highlight = withContext(NonCancellable) {
+        val (id, existing) = highlightLock.withLock {
+            val id = currentHighlightId(highlightId)
+            val existing = highlightDao.get(id)
+            existing?.let { highlightDao.upsert(it.copy(note = note, updatedAt = System.currentTimeMillis())) }
+            // The highlight itself has yet to be created: park the note in the outbox.
+            if (isLocalHighlight(id)) queueNote(id, existing?.bookmarkId, note)
+            id to existing
+        }
+        if (!isLocalHighlight(id)) {
             val server = runCatching {
                 api().updateHighlight(id, UpdateHighlightRequest(note = note)).toDomain()
             }.getOrNull()
             if (server != null) {
                 // An older text may still be waiting. Sent later, it would replace this one.
                 highlightOpDao.deleteForHighlightAndType(id, HighlightOpEntity.TYPE_UPDATE_NOTE)
-                highlightDao.upsert(server.toCacheEntity(synced = true))
+                highlightLock.withLock {
+                    val wasRemoved = existing != null && highlightDao.get(id) == null
+                    if (!wasRemoved) highlightDao.upsert(server.toCacheEntity(synced = true))
+                }
                 return@withContext server
             }
+            // Offline: the outbox sends it later.
+            queueNote(id, existing?.bookmarkId, note)
         }
-        // Offline, or the highlight itself is still a queued create: park the
-        // note in the outbox (collapsing repeated edits into one op).
+        pendingOpSync.schedule()
+        (existing?.copy(note = note))?.toDomain()
+            ?: Highlight(id, existing?.bookmarkId.orEmpty(), 0, 0, "yellow", null, note)
+    }
+
+    /** Put a note into the outbox, collapsing repeated edits into one op. */
+    private suspend fun queueNote(id: String, bookmarkId: String?, note: String) {
         highlightOpDao.deleteForHighlightAndType(id, HighlightOpEntity.TYPE_UPDATE_NOTE)
         highlightOpDao.insert(
             HighlightOpEntity(
                 highlightId = id,
-                bookmarkId = existing?.bookmarkId.orEmpty(),
+                bookmarkId = bookmarkId.orEmpty(),
                 type = HighlightOpEntity.TYPE_UPDATE_NOTE,
                 note = note,
                 createdAt = System.currentTimeMillis(),
             ),
         )
-        pendingOpSync.schedule()
-        (existing?.copy(note = note))?.toDomain()
-            ?: Highlight(id, existing?.bookmarkId.orEmpty(), 0, 0, "yellow", null, note)
+    }
+
+    /**
+     * The server has created the highlight [localId]. What the user has done to
+     * it in the meantime moves over to its new id.
+     */
+    private suspend fun onHighlightCreated(localId: String, created: Highlight) {
+        val wasRemoved = highlightLock.withLock {
+            creating -= localId
+            if (localId !in removed) {
+                // The new row comes first, so that the highlight is never gone.
+                val note = highlightDao.get(localId)?.note
+                highlightDao.upsert(created.toCacheEntity(synced = true).copy(note = note))
+                serverIds[localId] = created.id
+                highlightDao.delete(localId)
+                highlightOpDao.remapHighlightId(localId, created.id)
+            }
+            localId in removed
+        }
+        if (wasRemoved) deleteHighlight(created.id)
     }
 
     suspend fun createHighlight(
@@ -475,6 +529,7 @@ class KarakeepRepository @Inject constructor(
     ): Highlight = withContext(NonCancellable) {
         val localId = CachedHighlightEntity.LOCAL_ID_PREFIX + UUID.randomUUID()
         val local = Highlight(localId, bookmarkId, startOffset, endOffset, color, text, null)
+        creating += localId
         // Show it in the reader immediately, before the network round trip.
         highlightDao.upsert(local.toCacheEntity(synced = false))
         val created = runCatching {
@@ -489,35 +544,46 @@ class KarakeepRepository @Inject constructor(
             ).toDomain()
         }.getOrNull()
         if (created != null) {
-            highlightDao.delete(localId)
-            highlightDao.upsert(created.toCacheEntity(synced = true))
+            onHighlightCreated(localId, created)
             created
         } else {
-            highlightOpDao.insert(
-                HighlightOpEntity(
-                    highlightId = localId,
-                    bookmarkId = bookmarkId,
-                    type = HighlightOpEntity.TYPE_CREATE,
-                    startOffset = startOffset,
-                    endOffset = endOffset,
-                    color = color,
-                    text = text,
-                    createdAt = System.currentTimeMillis(),
-                ),
-            )
+            highlightLock.withLock {
+                // Removed in the meantime: there is nothing left to send.
+                if (localId !in removed) {
+                    highlightOpDao.insert(
+                        HighlightOpEntity(
+                            highlightId = localId,
+                            bookmarkId = bookmarkId,
+                            type = HighlightOpEntity.TYPE_CREATE,
+                            startOffset = startOffset,
+                            endOffset = endOffset,
+                            color = color,
+                            text = text,
+                            createdAt = System.currentTimeMillis(),
+                        ),
+                    )
+                }
+                creating -= localId
+            }
             pendingOpSync.schedule()
             local
         }
     }
 
-    suspend fun deleteHighlight(id: String) = withContext(NonCancellable) {
-        val existing = highlightDao.get(id)
-        highlightDao.delete(id)
-        if (id.startsWith(CachedHighlightEntity.LOCAL_ID_PREFIX)) {
-            // Never reached the server: drop its queued create/note; nothing to delete remotely.
-            highlightOpDao.deleteForHighlight(id)
-            return@withContext
+    suspend fun deleteHighlight(highlightId: String) = withContext(NonCancellable) {
+        val (id, existing) = highlightLock.withLock {
+            val id = currentHighlightId(highlightId)
+            val existing = highlightDao.get(id)
+            highlightDao.delete(id)
+            if (isLocalHighlight(id)) {
+                // Not on the server yet: drop its queued create/note. If it is on its
+                // way there, [onHighlightCreated] deletes it as soon as it has an id.
+                removed += id
+                highlightOpDao.deleteForHighlight(id)
+            }
+            id to existing
         }
+        if (isLocalHighlight(id)) return@withContext
         val deleted = runCatching { api().deleteHighlight(id); true }.getOrDefault(false)
         if (deleted) {
             highlightOpDao.deleteForHighlight(id)
@@ -537,16 +603,23 @@ class KarakeepRepository @Inject constructor(
     }
 
     /**
-     * Replay the highlights outbox in order. A queued create's local id is
-     * rewritten to the server id (in the cache and later ops) once it lands.
+     * Replay the highlights outbox, creates first and otherwise in order. A
+     * queued create's local id is rewritten to the server id (in the cache and
+     * later ops) once it lands. The note of a highlight that isn't on the server
+     * yet stays in the outbox: sent now, it would be refused and dropped.
      * Error handling mirrors [flushPendingOps]: 4xx dropped, 5xx capped, and
      * transport errors kept indefinitely.
      */
     suspend fun flushHighlightOps(): Boolean {
         var allCleared = true
-        val remap = mutableMapOf<String, String>()
-        for (op in highlightOpDao.all()) {
-            val effectiveId = remap[op.highlightId] ?: op.highlightId
+        val notCreated = creating.toMutableSet()
+        for (op in highlightOpDao.all().sortedBy { it.type != HighlightOpEntity.TYPE_CREATE }) {
+            if (op.highlightId in removed) continue // since this run began
+            if (op.type != HighlightOpEntity.TYPE_CREATE && op.highlightId in notCreated) {
+                allCleared = false
+                continue
+            }
+            val effectiveId = currentHighlightId(op.highlightId)
             val result = runCatching {
                 when (op.type) {
                     HighlightOpEntity.TYPE_CREATE -> {
@@ -559,13 +632,7 @@ class KarakeepRepository @Inject constructor(
                                 text = op.text,
                             ),
                         ).toDomain()
-                        // Swap the optimistic local row for the server's, keeping
-                        // any note the user added while it was still local.
-                        val local = highlightDao.get(op.highlightId)
-                        highlightDao.delete(op.highlightId)
-                        highlightDao.upsert(created.toCacheEntity(synced = true).copy(note = local?.note))
-                        highlightOpDao.remapHighlightId(op.highlightId, created.id)
-                        remap[op.highlightId] = created.id
+                        onHighlightCreated(op.highlightId, created)
                     }
                     HighlightOpEntity.TYPE_UPDATE_NOTE ->
                         api().updateHighlight(effectiveId, UpdateHighlightRequest(note = op.note.orEmpty()))
@@ -585,10 +652,14 @@ class KarakeepRepository @Inject constructor(
                         highlightOpDao.delete(op.id)
                     } else {
                         highlightOpDao.setAttempts(op.id, attempts)
+                        notCreated += op.highlightId
                         allCleared = false
                     }
                 }
-                else -> allCleared = false
+                else -> {
+                    notCreated += op.highlightId
+                    allCleared = false
+                }
             }
         }
         return allCleared
