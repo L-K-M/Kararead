@@ -744,6 +744,7 @@ fun ReaderScreen(
             pendingHighlightId = null
         } else {
             HighlightNoteDialog(
+                id = id,
                 highlight = hl,
                 onDismiss = { pendingHighlightId = null },
                 onSaveNote = { note -> viewModel.updateHighlightNote(id, note) },
@@ -756,12 +757,15 @@ fun ReaderScreen(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun HighlightNoteDialog(
+    id: String,
     highlight: ch.lkmc.kararead.data.model.Highlight,
     onDismiss: () -> Unit,
     onSaveNote: (String) -> Unit,
     onDelete: () -> Unit,
 ) {
-    var note by remember(highlight.id) { mutableStateOf(highlight.note.orEmpty()) }
+    // Not by highlight.id: a new highlight gets another one from the server, and
+    // what has been typed so far must survive that.
+    var note by remember(id) { mutableStateOf(highlight.note.orEmpty()) }
     androidx.compose.material3.AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Highlight") },

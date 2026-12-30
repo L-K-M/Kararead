@@ -353,7 +353,11 @@ class ReaderViewModel @Inject constructor(
         }
     }
 
-    fun highlight(id: String): Highlight? = _highlights.value.firstOrNull { it.id == id }
+    /** The highlight that has this id, or had it before the server gave it another one. */
+    fun highlight(id: String): Highlight? {
+        val current = repository.currentHighlightId(id)
+        return _highlights.value.firstOrNull { it.id == id || it.id == current }
+    }
 
     /** Highlights as Markdown for export/sharing, or null if there are none. */
     fun highlightsMarkdown(): String? {
