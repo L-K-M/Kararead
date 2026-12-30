@@ -83,7 +83,7 @@ class SearchViewModel @Inject constructor(
     }
 
     @OptIn(kotlinx.coroutines.FlowPreview::class)
-    val results: Flow<PagingData<Bookmark>> =
+    private val pagingFlow: Flow<PagingData<Bookmark>> =
         _query
             .debounce(300)
             .distinctUntilChanged()
@@ -93,6 +93,8 @@ class SearchViewModel @Inject constructor(
                 else repository.bookmarkPager(BookmarkSource.SearchSource(trimmed), QueueSort.NEWEST)
             }
             .cachedIn(viewModelScope)
+
+    val results: Flow<PagingData<Bookmark>> = repository.withFlagChanges(pagingFlow)
 
     fun onQueryChange(value: String) {
         _query.value = value

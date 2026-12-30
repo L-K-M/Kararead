@@ -13,14 +13,17 @@ import ch.lkmc.kararead.data.remote.dto.PaginatedBookmarksDto
 class BookmarksPagingSource(
     private val loader: suspend (cursor: String?, limit: Int) -> PaginatedBookmarksDto,
     private val mapper: (List<ch.lkmc.kararead.data.remote.dto.BookmarkDto>) -> List<Bookmark>,
+    private val now: () -> Long,
 ) : PagingSource<String, Bookmark>() {
 
     override suspend fun load(params: LoadParams<String>): LoadResult<String, Bookmark> {
         return try {
             val cursor = params.key
+            // Before the request: the answer may miss what changes while it is on its way.
+            val requestedAt = now()
             val response = loader(cursor, params.loadSize)
             LoadResult.Page(
-                data = mapper(response.bookmarks),
+                data = mapper(response.bookmarks).map { it.copy(requestedAt = requestedAt) },
                 prevKey = null, // forward-only cursor pagination
                 nextKey = response.nextCursor,
             )

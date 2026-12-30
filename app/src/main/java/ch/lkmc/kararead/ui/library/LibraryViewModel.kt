@@ -110,7 +110,7 @@ class LibraryViewModel @Inject constructor(
             .cachedIn(viewModelScope)
 
     val bookmarks: Flow<PagingData<Bookmark>> =
-        combine(pagingFlow, hiddenIds, tab) { data, hidden, t ->
+        combine(repository.withFlagChanges(pagingFlow), hiddenIds, tab) { data, hidden, t ->
             data.filter { bm ->
                 // The Read-later list is a reading queue, so drop articles already
                 // archived (read) — the Karakeep list endpoint returns them since

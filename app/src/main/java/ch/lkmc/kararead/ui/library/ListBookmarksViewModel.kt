@@ -45,7 +45,9 @@ class ListBookmarksViewModel @Inject constructor(
         repository.bookmarkPager(source, QueueSort.NEWEST).cachedIn(viewModelScope)
 
     val bookmarks: Flow<PagingData<Bookmark>> =
-        combine(pagingFlow, hiddenIds) { data, hidden -> data.filter { it.id !in hidden } }
+        combine(repository.withFlagChanges(pagingFlow), hiddenIds) { data, hidden ->
+            data.filter { it.id !in hidden }
+        }
 
     fun favourite(bookmark: Bookmark) {
         viewModelScope.launch { runCatching { repository.setFavourited(bookmark.id, !bookmark.favourited) } }

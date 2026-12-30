@@ -26,6 +26,8 @@ data class Bookmark(
     /** Estimated minutes to read, when known from cached content. */
     val readingTimeMinutes: Int?,
     val contentType: ContentType,
+    /** When a list asked for this row, by the clock of the repository's `FlagChanges`. */
+    val requestedAt: Long = 0,
 ) {
     val displayTitle: String
         get() = title.ifBlank { url?.let { prettyHost(it) } ?: "Untitled" }
