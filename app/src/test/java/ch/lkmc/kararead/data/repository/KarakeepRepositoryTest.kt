@@ -410,6 +410,90 @@ class KarakeepRepositoryTest {
         coVerify { highlightDao.upsertAll(match { list -> list.size == 1 && list.first().id == "srv2" }) }
     }
 
+    @Test
+    fun `refresh keeps a note that was edited offline`() = runTest {
+        coEvery { api.getBookmarkHighlights("b") } returns PaginatedHighlightsDto(
+            listOf(
+                HighlightDto(id = "srv1", bookmarkId = "b", note = "old"),
+                HighlightDto(id = "srv2", bookmarkId = "b", note = "from the web"),
+            ),
+        )
+        coEvery { highlightOpDao.all() } returns listOf(queuedNote("srv1", "edited"))
+
+        repo.refreshHighlights("b")
+
+        coVerify {
+            highlightDao.upsertAll(match { rows -> rows.map { it.note } == listOf("edited", "from the web") })
+        }
+    }
+
+    @Test
+    fun `the list of all highlights shows what was changed offline`() = runTest {
+        coEvery { api.getAllHighlights(any(), any()) } returns PaginatedHighlightsDto(
+            listOf(
+                HighlightDto(id = "srv1", bookmarkId = "b", note = "old"),
+                HighlightDto(id = "deleted", bookmarkId = "b"),
+                HighlightDto(id = "srv2", bookmarkId = "c"),
+            ),
+        )
+        coEvery { highlightOpDao.all() } returns listOf(
+            queuedNote("srv1", "edited"),
+            HighlightOpEntity(id = 2, highlightId = "deleted", bookmarkId = "b", type = HighlightOpEntity.TYPE_DELETE, createdAt = 0L),
+        )
+        // Written offline, so the server doesn't list it yet.
+        val local = CachedHighlightEntity("local-1", "b", 0, 5, "yellow", "hi", note = null, updatedAt = 0L, synced = false)
+        val known = local.copy(id = "srv2", bookmarkId = "c", synced = true)
+        coEvery { highlightDao.all() } returns listOf(local, known)
+
+        val all = repo.getAllHighlights()
+
+        assertEquals(listOf("local-1", "srv1", "srv2"), all.map { it.id })
+        assertEquals("edited", all.single { it.id == "srv1" }.note)
+        // The cache behind the offline list agrees.
+        coVerify {
+            highlightDao.upsertAll(match { rows -> rows.map { it.id to it.note } == listOf("srv1" to "edited", "srv2" to null) })
+        }
+    }
+
+    @Test
+    fun `a deletion that is sent while the list loads is not undone`() = runTest {
+        val outbox = mutableListOf(
+            HighlightOpEntity(id = 2, highlightId = "deleted", bookmarkId = "b", type = HighlightOpEntity.TYPE_DELETE, createdAt = 0L),
+        )
+        coEvery { highlightOpDao.all() } coAnswers { outbox.toList() }
+        coEvery { api.getAllHighlights(any(), any()) } coAnswers {
+            // The server has put its answer together, and then gets the deletion.
+            outbox.clear()
+            PaginatedHighlightsDto(
+                listOf(HighlightDto(id = "srv1", bookmarkId = "b"), HighlightDto(id = "deleted", bookmarkId = "b")),
+            )
+        }
+        coEvery { highlightDao.all() } returns emptyList()
+
+        assertEquals(listOf("srv1"), repo.getAllHighlights().map { it.id })
+        coVerify { highlightDao.upsertAll(match { rows -> rows.map { it.id } == listOf("srv1") }) }
+    }
+
+    @Test
+    fun `a note saved online replaces the one waiting in the outbox`() = runTest {
+        coEvery { api.updateHighlight("srv1", any()) } returns HighlightDto(id = "srv1", bookmarkId = "b", note = "newer")
+
+        repo.updateHighlightNote("srv1", "newer")
+
+        // Sent later, the older text would replace the newer one on the server.
+        coVerify { highlightOpDao.deleteForHighlightAndType("srv1", HighlightOpEntity.TYPE_UPDATE_NOTE) }
+        coVerify(exactly = 0) { highlightOpDao.insert(any()) }
+    }
+
+    private fun queuedNote(highlightId: String, note: String) = HighlightOpEntity(
+        id = 1,
+        highlightId = highlightId,
+        bookmarkId = "b",
+        type = HighlightOpEntity.TYPE_UPDATE_NOTE,
+        note = note,
+        createdAt = 0L,
+    )
+
     // --- Local backup (H9) ---
 
     @Test
