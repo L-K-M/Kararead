@@ -3,6 +3,7 @@ package ch.lkmc.kararead.data.repository
 import androidx.paging.Pager
 import androidx.paging.PagingConfig
 import androidx.paging.PagingData
+import androidx.paging.map
 import ch.lkmc.kararead.data.local.CachedArticleDao
 import ch.lkmc.kararead.data.local.CachedHighlightDao
 import ch.lkmc.kararead.data.local.CachedHighlightEntity
@@ -92,6 +93,8 @@ class KarakeepRepository @Inject constructor(
     private val _archivedIds = MutableSharedFlow<String>(extraBufferCapacity = 32)
     val archivedIds: SharedFlow<String> = _archivedIds
 
+    private val flagChanges = FlagChanges()
+
     // --- Paging ---
 
     fun bookmarkPager(source: BookmarkSource, sort: QueueSort): Flow<PagingData<Bookmark>> {
@@ -107,10 +110,18 @@ class KarakeepRepository @Inject constructor(
                 BookmarksPagingSource(
                     loader = { cursor, limit -> loadPage(source, order, cursor, limit) },
                     mapper = { list -> list.map { it.toDomain(assetResolver) } },
+                    now = flagChanges::now,
                 )
             },
         ).flow
     }
+
+    /**
+     * Cached [rows] of [bookmarkPager] that follow what is archived and favourited, in
+     * whichever screen that happens.
+     */
+    fun withFlagChanges(rows: Flow<PagingData<Bookmark>>): Flow<PagingData<Bookmark>> =
+        combine(rows, flagChanges.all) { data, changes -> data.map { it.withChanges(changes) } }
 
     private suspend fun loadPage(source: BookmarkSource, order: String, cursor: String?, limit: Int) =
         when (source) {
@@ -194,9 +205,15 @@ class KarakeepRepository @Inject constructor(
             // Optimistically reflect the change in the cache so offline/cached lists
             // update at once; the live listing will agree once it (re)loads.
             cacheDao.get(id)?.let { runCatching { cacheDao.upsert(it.copy(archived = archived)) } }
+            flagChanges.set(id, PendingOpEntity.TYPE_ARCHIVED, archived)
             val synced = runCatching {
                 api().updateBookmark(id, UpdateBookmarkRequest(archived = archived))
             }.isSuccess
+            if (synced) flagChanges.confirm(id, PendingOpEntity.TYPE_ARCHIVED, archived)
+            // Answers can be slow. If the user has changed the flag again since,
+            // this one must neither clear the newer change from the outbox nor,
+            // having failed, take its place there.
+            if (!flagChanges.isLatest(id, PendingOpEntity.TYPE_ARCHIVED, archived)) return@withContext
             if (synced) {
                 // The server now has the user's latest word on this field; a
                 // still-queued offline op is stale and must not replay later
@@ -215,9 +232,12 @@ class KarakeepRepository @Inject constructor(
     suspend fun setFavourited(id: String, favourited: Boolean): Unit =
         withContext(NonCancellable) {
             cacheDao.get(id)?.let { runCatching { cacheDao.upsert(it.copy(favourited = favourited)) } }
+            flagChanges.set(id, PendingOpEntity.TYPE_FAVOURITED, favourited)
             val synced = runCatching {
                 api().updateBookmark(id, UpdateBookmarkRequest(favourited = favourited))
             }.isSuccess
+            if (synced) flagChanges.confirm(id, PendingOpEntity.TYPE_FAVOURITED, favourited)
+            if (!flagChanges.isLatest(id, PendingOpEntity.TYPE_FAVOURITED, favourited)) return@withContext
             if (synced) {
                 runCatching { pendingOpDao.deleteFor(id, PendingOpEntity.TYPE_FAVOURITED) }
             } else {
@@ -227,14 +247,19 @@ class KarakeepRepository @Inject constructor(
 
     /** Add (or overwrite) an outbox entry and ask for a flush when online. */
     private suspend fun queueOp(id: String, type: String, value: Boolean) {
-        pendingOpDao.upsert(
-            PendingOpEntity(
-                bookmarkId = id,
-                type = type,
-                value = value,
-                createdAt = System.currentTimeMillis(),
-            ),
-        )
+        try {
+            pendingOpDao.upsert(
+                PendingOpEntity(
+                    bookmarkId = id,
+                    type = type,
+                    value = value,
+                    createdAt = System.currentTimeMillis(),
+                ),
+            )
+        } catch (e: Exception) {
+            flagChanges.drop(id, type, value)
+            throw e
+        }
         pendingOpSync.schedule()
     }
 
@@ -257,7 +282,11 @@ class KarakeepRepository @Inject constructor(
             when {
                 result.isSuccess -> {
                     pendingOpDao.delete(op.id)
-                    if (op.type == PendingOpEntity.TYPE_ARCHIVED && op.value) {
+                    flagChanges.confirm(op.bookmarkId, op.type, op.value)
+                    // Unless the user took it back while it was being sent.
+                    if (op.type == PendingOpEntity.TYPE_ARCHIVED && op.value &&
+                        flagChanges.isLatest(op.bookmarkId, op.type, op.value)
+                    ) {
                         runCatching { cacheDao.delete(op.bookmarkId) }
                         _archivedIds.tryEmit(op.bookmarkId)
                     }
@@ -267,6 +296,7 @@ class KarakeepRepository @Inject constructor(
                     // The server definitively rejected the change (bookmark
                     // deleted, bad request) — retrying can never succeed.
                     pendingOpDao.delete(op.id)
+                    flagChanges.drop(op.bookmarkId, op.type, op.value)
                 }
                 error is retrofit2.HttpException -> {
                     // Server-side error: retry, but cap so a permanently
@@ -274,6 +304,7 @@ class KarakeepRepository @Inject constructor(
                     val attempts = op.attempts + 1
                     if (attempts >= MAX_SYNC_ATTEMPTS) {
                         pendingOpDao.delete(op.id)
+                        flagChanges.drop(op.bookmarkId, op.type, op.value)
                     } else {
                         pendingOpDao.setAttempts(op.id, attempts)
                         allCleared = false
@@ -715,6 +746,7 @@ class KarakeepRepository @Inject constructor(
         runCatching { statsDao.clear() }
         runCatching { highlightDao.clear() }
         runCatching { highlightOpDao.clear() }
+        flagChanges.clear()
     }
 
     suspend fun cachedCount(): Int = cacheDao.count()

@@ -31,8 +31,12 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.yield
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Before
@@ -177,6 +181,70 @@ class KarakeepRepositoryTest {
 
         repo.setFavourited("abc", favourited = true)
         coVerify { pendingOpDao.deleteFor("abc", PendingOpEntity.TYPE_FAVOURITED) }
+    }
+
+    /** The first change gets [answer] only after the second one is done. */
+    private suspend fun TestScope.answerLate(first: UpdateBookmarkRequest, answer: Result<BookmarkDto>, second: suspend () -> Unit) {
+        val gate = CompletableDeferred<Unit>()
+        coEvery { api.updateBookmark("abc", first) } coAnswers { gate.await(); answer.getOrThrow() }
+        val change = launch {
+            first.favourited?.let { repo.setFavourited("abc", it) }
+            first.archived?.let { repo.setArchived("abc", it) }
+        }
+        yield()
+        second()
+        gate.complete(Unit)
+        change.join()
+    }
+
+    @Test
+    fun `a late answer keeps a newer change in the outbox`() = runTest {
+        coEvery { api.updateBookmark("abc", UpdateBookmarkRequest(favourited = false)) } throws
+            java.io.IOException("offline")
+        answerLate(UpdateBookmarkRequest(favourited = true), Result.success(BookmarkDto(id = "abc", favourited = true))) {
+            repo.setFavourited("abc", favourited = false)
+        }
+
+        coVerify { pendingOpDao.upsert(match { it.bookmarkId == "abc" && !it.value }) }
+        coVerify(exactly = 0) { pendingOpDao.deleteFor(any(), any()) }
+    }
+
+    @Test
+    fun `a change that fails late does not come back`() = runTest {
+        answerLate(UpdateBookmarkRequest(favourited = true), Result.failure(java.io.IOException("timeout"))) {
+            repo.setFavourited("abc", favourited = false)
+        }
+
+        coVerify(exactly = 0) { pendingOpDao.upsert(any()) }
+    }
+
+    @Test
+    fun `an article keeps its copy when the archiving was undone in the meantime`() = runTest {
+        answerLate(UpdateBookmarkRequest(archived = true), Result.success(BookmarkDto(id = "abc", archived = true))) {
+            repo.setArchived("abc", archived = false)
+        }
+
+        coVerify(exactly = 0) { cacheDao.delete(any()) }
+    }
+
+    @Test
+    fun `an article keeps its copy when the archiving was undone while the queue was sent`() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        coEvery { pendingOpDao.all() } returns listOf(
+            PendingOpEntity(id = 1, bookmarkId = "abc", type = PendingOpEntity.TYPE_ARCHIVED, value = true, createdAt = 0),
+        )
+        coEvery { api.updateBookmark("abc", UpdateBookmarkRequest(archived = true)) } coAnswers {
+            gate.await()
+            BookmarkDto(id = "abc", archived = true)
+        }
+        val flush = launch { repo.flushPendingOps() }
+        yield()
+        repo.setArchived("abc", archived = false)
+        gate.complete(Unit)
+        flush.join()
+
+        coVerify(exactly = 0) { cacheDao.delete(any()) }
+        coVerify { pendingOpDao.delete(1) }
     }
 
     @Test
